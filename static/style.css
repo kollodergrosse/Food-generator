@@ -365,18 +365,27 @@ form input:focus, form select:focus {
 
 .status.error { color: #fb7185; }
 
+/* Spaltenansicht: ein Tag pro Spalte, nebeneinander in einer Reihe statt zeilenweise umbrechend.
+   Passen nicht alle Spalten auf den Bildschirm, wird horizontal gescrollt statt umzubrechen -
+   scroll-snap sorgt dafür, dass beim Scrollen immer eine ganze Spalte einrastet. */
 .wochenplan-grid {
   display: flex;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
+  align-items: flex-start;
   gap: var(--space-4);
+  overflow-x: auto;
+  padding-bottom: var(--space-3);
+  scroll-snap-type: x proximity;
+  -webkit-overflow-scrolling: touch;
 }
 
 .tag-card {
-  /* Feste Breite statt Grid-Spalte: bleibt bei ungerader Kartenanzahl eine Karte allein in der
-     letzten Zeile übrig, behält sie dieselbe Breite wie alle anderen, statt doppelt so breit zu
-     wirken (kein grid-column-Stretching). Der abgezogene Wert ist die Hälfte von .wochenplan-grid
-     gap und muss mit diesem in Sync bleiben. */
-  flex: 0 1 calc(50% - var(--space-2));
+  /* Feste Spaltenbreite statt prozentualer Breite: bleibt beim Umbruch in einer Zeile stabil und
+     erlaubt der Grid-Elternregel oben, überzählige Spalten per horizontalem Scroll statt per
+     Zeilenumbruch anzuzeigen. */
+  flex: 0 0 220px;
+  width: 220px;
+  scroll-snap-align: start;
   background: var(--color-bg-elevated);
   border: 1px solid var(--color-border);
   border-radius: 12px;
@@ -386,7 +395,7 @@ form input:focus, form select:focus {
 }
 
 @media (max-width: 560px) {
-  .tag-card { flex-basis: 100%; }
+  .tag-card { flex: 0 0 78vw; width: 78vw; }
 }
 
 .tag-card:hover {
@@ -425,7 +434,24 @@ form input:focus, form select:focus {
   font-size: var(--text-xs);
 }
 
-.tag-card p { margin: var(--space-1) 0; font-size: var(--text-sm); }
+/* Gerichte-Block innerhalb einer Wochenplan-Tagesspalte: eigener Block pro Mahlzeit statt einer
+   einzelnen Zeile, damit Platz für die zusätzliche Meta-Zeile (Portionen/Zeit/Kalorien) ist - die
+   Spalte wächst dadurch etwas in die Höhe, was hier bewusst zugelassen wird. */
+.tag-card-gericht {
+  margin: var(--space-3) 0 0;
+  padding: 0 0 0 var(--space-2);
+  border-left: 2px solid var(--color-border);
+}
+
+.tag-card-gericht:first-of-type { margin-top: var(--space-4); }
+
+.tag-card-gericht-titel { margin: 0; font-size: var(--text-sm); }
+
+.tag-card-gericht-meta {
+  margin: var(--space-1) 0 0;
+  font-size: var(--text-xs);
+  color: var(--color-text-muted);
+}
 
 /* Tages-Detailansicht: Overlay + zentriertes Modal, geöffnet per Klick auf eine Tageskarte
    (siehe script.js) - die Wochenübersicht bleibt dabei unverändert im Hintergrund stehen. */
@@ -763,14 +789,45 @@ form input:focus, form select:focus {
 
 #profil-hinzufuegen-btn { margin-bottom: var(--space-3); }
 
-.einkaufsliste-erstellen-bereich {
+/* Tage-Reiter der Einkaufsliste: "Gesamt" plus ein Reiter je Wochentag, mehrere Wochentag-Reiter
+   gleichzeitig aktivierbar (siehe script.js: einkaufslisteTabAngeklickt). */
+.einkaufsliste-tabs {
   display: flex;
-  align-items: center;
-  gap: var(--space-3);
+  flex-wrap: wrap;
+  gap: var(--space-2);
   margin-bottom: var(--space-4);
 }
 
-.einkaufsliste-erstellen-bereich .status { margin-top: 0; }
+.einkaufsliste-tabs[hidden] { display: none; }
+
+.einkaufsliste-tab {
+  padding: var(--space-1) var(--space-3);
+  border-radius: 999px;
+  border: 1px solid var(--color-border);
+  background: var(--color-bg-elevated);
+  color: var(--color-text-muted);
+  font-family: inherit;
+  font-size: var(--text-sm);
+  cursor: pointer;
+  transition: border-color 0.15s ease, color 0.15s ease, box-shadow 0.15s ease;
+}
+
+.einkaufsliste-tab:hover:not(:disabled) {
+  border-color: var(--color-border-hover);
+  color: var(--color-text);
+}
+
+.einkaufsliste-tab.aktiv {
+  border-color: rgba(34, 211, 238, 0.5);
+  background: var(--color-input-bg);
+  color: var(--color-text);
+  box-shadow: var(--glow-cyan);
+}
+
+.einkaufsliste-tab:disabled {
+  opacity: 0.35;
+  cursor: not-allowed;
+}
 
 .einkaufsliste-hinzufuegen {
   display: grid;
@@ -779,7 +836,32 @@ form input:focus, form select:focus {
   margin-bottom: var(--space-4);
 }
 
+.einkaufsliste-hinzufuegen[hidden] { display: none; }
+
 .einkaufsliste-hinzufuegen input { margin-top: 0; }
+
+/* Äußerer Container der Einkaufsliste: eine Gruppe (Überschrift + <ul class="einkaufsliste">) pro
+   Kategorie (siehe categories.py/script.js: renderGruppierteEinkaufsliste) - die 2-Spalten-Ansicht
+   bleibt dabei innerhalb jeder einzelnen Kategorie-Liste erhalten, nur die Kategorien selbst stehen
+   untereinander statt gemischt in einem einzigen 2-Spalten-Block zu stehen. */
+.einkaufsliste-gruppen {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+}
+
+.einkaufsliste-gruppen[hidden] { display: none; }
+
+.einkaufsliste-kategorie-titel {
+  margin: var(--space-5) 0 var(--space-1);
+  font-size: var(--text-sm);
+  font-weight: 600;
+  color: var(--color-text-muted);
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+
+.einkaufsliste-kategorie-titel:first-child { margin-top: 0; }
 
 .einkaufsliste {
   list-style: none;

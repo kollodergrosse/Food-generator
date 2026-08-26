@@ -180,9 +180,11 @@
     <section id="view-einkaufsliste" class="view card" hidden>
       <button type="button" class="zurueck-btn" data-view="start">← Menüauswahl</button>
       <h2>Einkaufsliste</h2>
-      <div class="einkaufsliste-erstellen-bereich">
-        <button type="button" id="einkaufsliste-erstellen-btn" class="btn btn-primary" hidden>🧾 Einkaufsliste erstellen</button>
-        <p id="einkaufsliste-erstellen-status" class="status"></p>
+      <div id="einkaufsliste-tage-filter" class="einkaufsliste-tabs" hidden>
+        <button type="button" class="einkaufsliste-tab aktiv" data-tag="__gesamt__">Gesamt</button>
+        {% for tag, kurz in wochentage %}
+        <button type="button" class="einkaufsliste-tab" data-tag="{{ tag }}">{{ kurz }}</button>
+        {% endfor %}
       </div>
       <form id="einkaufsliste-hinzufuegen-form" class="einkaufsliste-hinzufuegen">
         <input type="text" class="einkaufsliste-neu-menge" placeholder="Menge">
@@ -190,7 +192,9 @@
         <input type="text" class="einkaufsliste-neu-name" placeholder="Artikel" required>
         <button type="submit" class="btn btn-secondary btn-klein">+ Hinzufügen</button>
       </form>
-      <ul id="einkaufsliste" class="einkaufsliste"></ul>
+      <div id="einkaufsliste" class="einkaufsliste-gruppen"></div>
+      <p id="einkaufsliste-gefiltert-hinweis" class="hint" hidden>Gefilterte Ansicht für die ausgewählten Tage - Mengen sind nur für diese Tage berechnet. Zum Bearbeiten/Hinzufügen alle Tage auswählen.</p>
+      <div id="einkaufsliste-gefiltert" class="einkaufsliste-gruppen" hidden></div>
     </section>
 
     <section id="view-eigene-rezepte" class="view card" hidden>

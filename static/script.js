@@ -114,6 +114,23 @@ function renderTagRezept(mahlzeit, gericht, rezept) {
     </div>`;
 }
 
+// Rendert die kompakte Vorschau eines Gerichts innerhalb einer Wochenplan-Tagesspalte: Name plus
+// Portionen/Zeit/Kalorien, sofern das Rezept bekannt ist. Die Spalte darf dafür in die Höhe wachsen
+// (siehe .tag-card in style.css) - die volle Ansicht mit Zutaten und Zubereitung bleibt dem
+// Tages-Modal (renderTagRezept) vorbehalten, das per Klick auf die Spalte geöffnet wird.
+function renderTagKartenGericht(mahlzeit, gericht, rezept) {
+  const kalorien = rezept && Number(rezept.naehrwerte && rezept.naehrwerte.kalorien) > 0
+    ? `${rezept.naehrwerte.kalorien} kcal` : null;
+  const meta = rezept
+    ? [rezept.portionen ? `${rezept.portionen} Portion(en)` : null, rezept.zeit_minuten ? `${rezept.zeit_minuten} Min.` : null, kalorien]
+        .filter(Boolean).join(" · ")
+    : "";
+  return `<div class="tag-card-gericht">
+      <p class="tag-card-gericht-titel"><strong>${mahlzeit}:</strong> ${gericht}</p>
+      ${meta ? `<p class="tag-card-gericht-meta">${meta}</p>` : ""}
+    </div>`;
+}
+
 // --- Gemeinsames Detail-Modal (Wochenplan-Tage & Gerichte-Datenbank) ---
 const detailModal = document.getElementById("tag-modal");
 const detailModalOverlay = document.getElementById("tag-modal-overlay");
@@ -180,8 +197,8 @@ function renderPlan(plan) {
 
   grid.innerHTML = "";
   schliesseDetailModal();
-  einkaufslisteErstellt = Boolean(plan && plan.einkaufsliste_erstellt);
   renderEinkaufsliste(plan ? plan.einkaufsliste : []);
+  aktualisiereEinkaufslisteTageFilter(plan);
 
   if (!plan) {
     grid.innerHTML = '<p class="empty-hint">Noch kein Plan erstellt. Klicke oben auf "Essensplan erstellen".</p>';
@@ -203,7 +220,7 @@ function renderPlan(plan) {
     tagCard.setAttribute("aria-haspopup", "dialog");
     tagCard.innerHTML =
       `<span class="tag-header"><span class="tag-datum">${datum}</span> ${tag}${temperatur !== undefined ? ` <span class="temp">${temperatur}°C</span>` : ""}</span>
-      ${mahlzeitenSort.map(([mahlzeit, gericht]) => `<p><strong>${mahlzeit}:</strong> ${gericht}</p>`).join("")}`;
+      ${mahlzeitenSort.map(([mahlzeit, gericht]) => renderTagKartenGericht(mahlzeit, gericht, (plan.rezepte || {})[gericht])).join("")}`;
     const oeffnen = () => oeffneTagModal(tagCard, tag, datum, temperatur, mahlzeitenSort, plan.rezepte);
     tagCard.addEventListener("click", oeffnen);
     tagCard.addEventListener("keydown", (e) => {
@@ -215,61 +232,218 @@ function renderPlan(plan) {
   });
 }
 
+// --- Einkaufsliste: nach Tagen filtern (Reiter, mehrere Tage gleichzeitig wählbar) ---
+const EINKAUFSLISTE_GESAMT_TAG = "__gesamt__";
+// Tage, für die der aktuelle Plan tatsächlich einen Eintrag hat - ein Reiter für einen Tag ohne
+// Eintrag ließe sich zwar anklicken, würde aber nie etwas anzeigen, deshalb wird er deaktiviert.
+let verfuegbareEinkaufslisteTage = [];
+
+/** Wird bei jedem (Neu-)Rendern des Plans aufgerufen: (de)aktiviert die Tages-Reiter passend zum
+ * aktuellen Plan und springt zurück auf "Gesamt" (= normale Gesamtansicht), da ein neuer Plan die
+ * vorherige Tagesauswahl ungültig machen kann. */
+function aktualisiereEinkaufslisteTageFilter(plan) {
+  verfuegbareEinkaufslisteTage = plan ? Object.keys(plan.wochenplan || {}) : [];
+  const filterBereich = document.getElementById("einkaufsliste-tage-filter");
+  filterBereich.hidden = verfuegbareEinkaufslisteTage.length === 0;
+  filterBereich.querySelectorAll(".einkaufsliste-tab").forEach((tab) => {
+    const istGesamt = tab.dataset.tag === EINKAUFSLISTE_GESAMT_TAG;
+    tab.disabled = !istGesamt && !verfuegbareEinkaufslisteTage.includes(tab.dataset.tag);
+    tab.classList.toggle("aktiv", istGesamt);
+  });
+  wendeEinkaufslisteTageFilterAn();
+}
+
+/** Ein Klick auf "Gesamt" springt exklusiv dorthin (hebt jede Tagesauswahl auf); ein Klick auf
+ * einen Wochentag-Reiter schaltet nur diesen einen um (Mehrfachauswahl) und deaktiviert "Gesamt" -
+ * bleibt dabei kein Tag mehr ausgewählt, springt die Ansicht automatisch zurück auf "Gesamt" statt
+ * eine leere Auswahl anzuzeigen. */
+function einkaufslisteTabAngeklickt(tab) {
+  if (tab.disabled) return;
+  const gesamtTab = document.querySelector('.einkaufsliste-tab[data-tag="' + EINKAUFSLISTE_GESAMT_TAG + '"]');
+  if (tab === gesamtTab) {
+    document.querySelectorAll(".einkaufsliste-tab").forEach((t) => t.classList.toggle("aktiv", t === gesamtTab));
+  } else {
+    tab.classList.toggle("aktiv");
+    const nochEinTagAktiv = [...document.querySelectorAll(".einkaufsliste-tab")]
+      .some((t) => t !== gesamtTab && t.classList.contains("aktiv"));
+    gesamtTab.classList.toggle("aktiv", !nochEinTagAktiv);
+  }
+  wendeEinkaufslisteTageFilterAn();
+}
+
+/** Zeigt bei aktivem "Gesamt"-Reiter die normale, bearbeitbare Einkaufsliste; sobald mindestens ein
+ * Wochentag-Reiter aktiv ist, stattdessen eine schreibgeschützte, auf die gewählten Tage
+ * beschränkte und dafür neu berechnete Ansicht (rein deterministisch, kein KI-Aufruf, siehe
+ * AIClient.filter_ingredients_by_days - reagiert deshalb sofort auf jede Änderung). Bearbeiten und
+ * Hinzufügen bleiben an die normale Gesamtliste gebunden und sind während des Filterns ausgeblendet,
+ * da die gefilterten Mengen nicht den Positionen der gespeicherten Liste entsprechen - Abhaken geht
+ * dagegen in beiden Ansichten (per Name statt Position, siehe erzeugeGefiltertenEinkaufslistenEintrag).
+ * Die "Gesamt"-Liste wird deshalb bei jedem Wechsel dorthin frisch vom Server geladen statt die
+ * beim letzten Rendern erzeugte DOM wiederzuverwenden - sonst würde ein Abhaken in der gefilterten
+ * Ansicht dort nicht sichtbar, solange man nicht die ganze Seite neu lädt. */
+async function wendeEinkaufslisteTageFilterAn() {
+  const gesamtAktiv = document
+    .querySelector('.einkaufsliste-tab[data-tag="' + EINKAUFSLISTE_GESAMT_TAG + '"]')
+    .classList.contains("aktiv");
+  const gewaehlteTage = [...document.querySelectorAll(".einkaufsliste-tab.aktiv")]
+    .map((t) => t.dataset.tag)
+    .filter((tag) => tag !== EINKAUFSLISTE_GESAMT_TAG);
+
+  const normaleListe = document.getElementById("einkaufsliste");
+  const gefilterteListe = document.getElementById("einkaufsliste-gefiltert");
+  const gefilterterHinweis = document.getElementById("einkaufsliste-gefiltert-hinweis");
+  const hinzufuegenForm = document.getElementById("einkaufsliste-hinzufuegen-form");
+
+  if (gesamtAktiv || verfuegbareEinkaufslisteTage.length === 0) {
+    try {
+      const resp = await fetch("/api/plan");
+      const plan = await resp.json();
+      if (plan) renderEinkaufsliste(plan.einkaufsliste);
+    } catch (err) {
+      // Netzwerkfehler: zuletzt gerenderte Liste stehen lassen statt sie zu leeren
+    }
+    normaleListe.hidden = false;
+    hinzufuegenForm.hidden = false;
+    gefilterteListe.hidden = true;
+    gefilterterHinweis.hidden = true;
+    return;
+  }
+
+  normaleListe.hidden = true;
+  hinzufuegenForm.hidden = true;
+  gefilterterHinweis.hidden = false;
+  gefilterteListe.hidden = false;
+
+  gefilterteListe.innerHTML = '<p class="empty-hint">Lade …</p>';
+  try {
+    const resp = await fetch("/api/plan/einkaufsliste/gefiltert", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ tage: gewaehlteTage }),
+    });
+    const data = await resp.json();
+    if (!resp.ok || data.status !== "ok") {
+      gefilterteListe.innerHTML = `<p class="empty-hint">Fehler: ${data.meldung || "unbekannt"}</p>`;
+      return;
+    }
+    if (!data.einkaufsliste.length) {
+      gefilterteListe.innerHTML = '<p class="empty-hint">Keine Zutaten für die gewählten Tage.</p>';
+      return;
+    }
+    renderGruppierteEinkaufsliste(
+      gefilterteListe,
+      data.einkaufsliste.map((zutat) => ({ zutat })),
+      (zutat) => erzeugeGefiltertenEinkaufslistenEintrag(zutat)
+    );
+  } catch (err) {
+    gefilterteListe.innerHTML = `<p class="empty-hint">Fehler: ${err.message}</p>`;
+  }
+}
+
+/** Baut ein <li> der gefilterten Einkaufsliste: nur Checkbox zum Abhaken plus Text - Bearbeiten und
+ * Löschen bleiben der "Gesamt"-Liste vorbehalten, da die gefilterten Mengen nicht den Positionen
+ * der gespeicherten Liste entsprechen (siehe wendeEinkaufslisteTageFilterAn). Das Abhaken selbst
+ * geht dagegen per Name statt Position (siehe haekeGefilterteEinkaufslistenPosition) und wirkt sich
+ * daher genauso auf die "Gesamt"-Liste aus wie umgekehrt. */
+function erzeugeGefiltertenEinkaufslistenEintrag(zutat) {
+  const li = document.createElement("li");
+  li.className = "einkaufsliste-item" + (zutat.abgehakt ? " abgehakt" : "");
+
+  const checkbox = document.createElement("input");
+  checkbox.type = "checkbox";
+  checkbox.checked = Boolean(zutat.abgehakt);
+  checkbox.addEventListener("change", () => haekeGefilterteEinkaufslistenPosition(zutat.name, checkbox.checked, li, checkbox));
+
+  const text = document.createElement("span");
+  text.className = "einkaufsliste-text";
+  text.textContent = formatiereZutat(zutat);
+
+  li.appendChild(checkbox);
+  li.appendChild(text);
+  return li;
+}
+
+/** Hakt einen Artikel der gefilterten Ansicht per Name (nicht Position) ab - siehe
+ * erzeugeGefiltertenEinkaufslistenEintrag - und macht die Änderung bei einem Fehler wieder
+ * rückgängig, analog zu haekeEinkaufslistenPosition. */
+async function haekeGefilterteEinkaufslistenPosition(name, abgehakt, li, checkbox) {
+  li.classList.toggle("abgehakt", abgehakt);
+  try {
+    const resp = await fetch("/api/plan/einkaufsliste/gefiltert/abhaken", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ name, abgehakt }),
+    });
+    if (!resp.ok) throw new Error("Speichern fehlgeschlagen");
+  } catch (err) {
+    li.classList.toggle("abgehakt", !abgehakt);
+    checkbox.checked = !abgehakt;
+  }
+}
+
+document.querySelectorAll(".einkaufsliste-tab").forEach((tab) => {
+  tab.addEventListener("click", () => einkaufslisteTabAngeklickt(tab));
+});
+
+// --- Einkaufsliste: nach Kategorien gruppiert anzeigen (siehe categories.py) ---
+// Feste Anzeigereihenfolge der Kategorien - muss mit den Kategorienamen aus categories.py
+// übereinstimmen (die Zuordnung selbst kommt fertig vom Server, siehe zutat.kategorie).
+const EINKAUFSLISTE_KATEGORIE_REIHENFOLGE = [
+  "Obst & Gemüse", "Brot & Backwaren", "Milchprodukte & Eier", "Fleisch, Wurst & Fisch",
+  "Getreide, Reis & Hülsenfrüchte", "Gewürze & Backzutaten", "Öle, Essig & Saucen",
+  "Getränke", "Sonstiges",
+];
+
+/** Gruppiert Einträge (jeweils {zutat, index}, index optional) nach zutat.kategorie in fester
+ * Reihenfolge; eine unbekannte Kategorie landet am Ende statt kommentarlos zu verschwinden. Leere
+ * Kategorien werden ausgelassen. */
+function gruppiereNachKategorie(eintraege) {
+  const gruppen = new Map();
+  eintraege.forEach((eintrag) => {
+    const kategorie = eintrag.zutat.kategorie || "Sonstiges";
+    if (!gruppen.has(kategorie)) gruppen.set(kategorie, []);
+    gruppen.get(kategorie).push(eintrag);
+  });
+  const unbekannte = [...gruppen.keys()].filter((k) => !EINKAUFSLISTE_KATEGORIE_REIHENFOLGE.includes(k));
+  return [...EINKAUFSLISTE_KATEGORIE_REIHENFOLGE, ...unbekannte]
+    .filter((kategorie) => gruppen.has(kategorie))
+    .map((kategorie) => ({ kategorie, eintraege: gruppen.get(kategorie) }));
+}
+
+/** Rendert `eintraege` gruppiert nach Kategorie in `container`: pro Kategorie eine Überschrift plus
+ * eine eigene <ul>, deren <li>-Elemente durch baueEintrag(zutat, index) erzeugt werden - so bleibt
+ * z.B. der Index für Abhaken/Bearbeiten/Löschen der ORIGINALE Index in der ungruppierten Liste,
+ * unabhängig von der Position innerhalb der jeweiligen Kategorie-Gruppe. */
+function renderGruppierteEinkaufsliste(container, eintraege, baueEintrag) {
+  container.innerHTML = "";
+  gruppiereNachKategorie(eintraege).forEach(({ kategorie, eintraege: gruppenEintraege }) => {
+    const titel = document.createElement("h3");
+    titel.className = "einkaufsliste-kategorie-titel";
+    titel.textContent = kategorie;
+    const liste = document.createElement("ul");
+    liste.className = "einkaufsliste";
+    gruppenEintraege.forEach(({ zutat, index }) => liste.appendChild(baueEintrag(zutat, index)));
+    container.appendChild(titel);
+    container.appendChild(liste);
+  });
+}
+
 // --- Einkaufsliste: anzeigen, abhaken, bearbeiten, löschen, frei hinzufügen ---
 let aktuelleEinkaufsliste = [];
-// Ob die aktuelle Liste bereits durch den KI-Zusammenfassen-Aufruf gelaufen ist (siehe
-// AIClient.generate_shopping_list) - false direkt nach dem Erstellen eines Essensplans, wenn sie
-// noch die rohe, nur pro Rezept aufsummierte Liste ist (kann dieselbe Zutat noch mehrfach mit
-// unterschiedlicher Einheit enthalten). Steuert, ob der "Einkaufsliste erstellen"-Button oder der
-// "neu zusammenfassen"-Button angezeigt wird.
-let einkaufslisteErstellt = false;
 
-/** Rendert die Einkaufsliste neu und merkt sie sich in aktuelleEinkaufsliste, damit ein Abbrechen
- * beim Bearbeiten einer Position ohne erneuten Server-Request zur vorherigen Ansicht zurückkann. */
+/** Rendert die Einkaufsliste neu (gruppiert nach Kategorie) und merkt sie sich in
+ * aktuelleEinkaufsliste, damit ein Abbrechen beim Bearbeiten einer Position ohne erneuten
+ * Server-Request zur vorherigen Ansicht zurückkann. */
 function renderEinkaufsliste(liste) {
   aktuelleEinkaufsliste = liste || [];
   const einkaufsliste = document.getElementById("einkaufsliste");
-  einkaufsliste.innerHTML = "";
-  aktuelleEinkaufsliste.forEach((zutat, index) => {
-    einkaufsliste.appendChild(erzeugeEinkaufslistenEintrag(zutat, index));
-  });
-  aktualisiereEinkaufslisteErstellenButton();
-}
-
-/** Blendet den "Einkaufsliste erstellen"-Button nur ein, wenn es überhaupt Einträge zum
- * Zusammenfassen gibt, und beschriftet ihn je nachdem, ob schon einmal zusammengefasst wurde. */
-function aktualisiereEinkaufslisteErstellenButton() {
-  const btn = document.getElementById("einkaufsliste-erstellen-btn");
-  btn.hidden = aktuelleEinkaufsliste.length === 0;
-  btn.textContent = einkaufslisteErstellt ? "🔄 Einkaufsliste neu zusammenfassen" : "🧾 Einkaufsliste erstellen";
-}
-
-// --- Einkaufsliste: per Knopfdruck durch die KI zusammenfassen lassen ---
-document.getElementById("einkaufsliste-erstellen-btn").addEventListener("click", async () => {
-  const btn = document.getElementById("einkaufsliste-erstellen-btn");
-  const status = document.getElementById("einkaufsliste-erstellen-status");
-  btn.disabled = true;
-  status.textContent = "Fasse Einkaufsliste zusammen – das kann einige Sekunden dauern.";
-  status.className = "status";
-  try {
-    const resp = await fetch("/api/plan/einkaufsliste/erstellen", { method: "POST" });
-    const data = await resp.json();
-    if (resp.ok && data.status === "ok") {
-      einkaufslisteErstellt = true;
-      renderEinkaufsliste(data.einkaufsliste);
-      status.textContent = "✓ Einkaufsliste zusammengefasst";
-    } else {
-      status.textContent = "Fehler: " + data.meldung;
-      status.className = "status error";
-    }
-  } catch (err) {
-    status.textContent = "Fehler: " + err.message;
-    status.className = "status error";
-  } finally {
-    btn.disabled = false;
-    setTimeout(() => (status.textContent = ""), 4000);
+  if (!aktuelleEinkaufsliste.length) {
+    einkaufsliste.innerHTML = '<p class="empty-hint">Die Einkaufsliste ist leer.</p>';
+    return;
   }
-});
+  const eintraege = aktuelleEinkaufsliste.map((zutat, index) => ({ zutat, index }));
+  renderGruppierteEinkaufsliste(einkaufsliste, eintraege, erzeugeEinkaufslistenEintrag);
+}
 
 /** Baut ein einzelnes <li> der Einkaufsliste: Checkbox zum Abhaken, Text, Bearbeiten- und Löschen-Button. */
 function erzeugeEinkaufslistenEintrag(zutat, index) {

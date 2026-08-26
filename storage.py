@@ -6,7 +6,8 @@ from sqlalchemy import select
 
 import db
 import weather
-from models import NUTRITION_FIELDS, CustomRecipe, Household, Ingredient, MealPlan, Nutrition, UserProfile, Visitor, _meals_by_day_from_raw
+from ai_client import AIClient
+from models import NUTRITION_FIELDS, CustomRecipe, Household, Ingredient, MealPlan, Nutrition, Recipe, UserProfile, Visitor, _meals_by_day_from_raw
 
 HOUSEHOLD_ID = 1  # there is currently exactly one household
 
@@ -222,6 +223,11 @@ def save_plan(plan: MealPlan) -> None:
                 youtube_link=recipe.youtube_link,
                 **_nutrition_orm_kwargs(recipe.nutrition),
             ))
+        for day, ingredients in plan.ingredients_by_day.items():
+            for ingredient in ingredients:
+                plan_row.daily_ingredients.append(db.DailyIngredientORM(
+                    day=day, name=ingredient.name, amount=ingredient.amount, unit=ingredient.unit,
+                ))
         session.add(plan_row)
         session.commit()
 
@@ -235,17 +241,21 @@ def _latest_plan_row(session):
 
 
 def set_shopping_list_checked(index: int, checked: bool) -> Optional[List[Ingredient]]:
-    """Checks/unchecks an item in the shopping list of the current (latest) plan."""
+    """Checks/unchecks an item in the shopping list of the current (latest) plan, by delegating to
+    the same name-keyed checked state the day filter's checkboxes use (see set_ingredient_checked) -
+    so checking an item off here also shows it checked in any filtered view, and vice versa."""
     with db.SessionLocal() as session:
         plan_row = _latest_plan_row(session)
         if plan_row is None or not (0 <= index < len(plan_row.shopping_list)):
             return None
+        name = plan_row.shopping_list[index].get("name", "")
+        items = [Ingredient.from_dict(i) for i in plan_row.shopping_list]
 
-        items = list(plan_row.shopping_list)
-        items[index] = {**items[index], "abgehakt": checked}
-        plan_row.shopping_list = items  # reassign the column so SQLAlchemy detects the change
-        session.commit()
-        return [Ingredient.from_dict(i) for i in items]
+    set_ingredient_checked(name, checked)
+
+    with db.SessionLocal() as session:
+        checked_names = _latest_plan_row(session).checked_ingredients
+    return _apply_checked_state(items, checked_names)
 
 
 def add_shopping_list_item(name: str, amount: str = "", unit: str = "") -> List[Ingredient]:
@@ -262,8 +272,9 @@ def add_shopping_list_item(name: str, amount: str = "", unit: str = "") -> List[
         items = list(plan_row.shopping_list)
         items.append(Ingredient(name=name, amount=amount, unit=unit).to_dict())
         plan_row.shopping_list = items
+        checked_names = plan_row.checked_ingredients
         session.commit()
-        return [Ingredient.from_dict(i) for i in items]
+        return _apply_checked_state([Ingredient.from_dict(i) for i in items], checked_names)
 
 
 def update_shopping_list_item(index: int, name: str, amount: str, unit: str) -> Optional[List[Ingredient]]:
@@ -276,8 +287,9 @@ def update_shopping_list_item(index: int, name: str, amount: str, unit: str) -> 
         items = list(plan_row.shopping_list)
         items[index] = {**items[index], "name": name, "menge": amount, "einheit": unit}
         plan_row.shopping_list = items
+        checked_names = plan_row.checked_ingredients
         session.commit()
-        return [Ingredient.from_dict(i) for i in items]
+        return _apply_checked_state([Ingredient.from_dict(i) for i in items], checked_names)
 
 
 def delete_shopping_list_item(index: int) -> Optional[List[Ingredient]]:
@@ -290,8 +302,58 @@ def delete_shopping_list_item(index: int) -> Optional[List[Ingredient]]:
         items = list(plan_row.shopping_list)
         items.pop(index)
         plan_row.shopping_list = items
+        checked_names = plan_row.checked_ingredients
         session.commit()
-        return [Ingredient.from_dict(i) for i in items]
+        return _apply_checked_state([Ingredient.from_dict(i) for i in items], checked_names)
+
+
+def _recipes_from_rows(rows) -> dict:
+    """Converts a MealPlanORM's RecipeORM rows into the {name: Recipe} shape AIClient's per-day
+    helpers expect, routing through Recipe.from_dict() instead of duplicating its field mapping."""
+    return {
+        r.name: Recipe.from_dict(r.name, {
+            "portionen": r.servings,
+            "zeit_minuten": r.time_minutes,
+            "zutaten": r.ingredients,
+            "zubereitung": r.instructions,
+            "naehrwerte": _nutrition_dict_from_row(r),
+            "youtube_link": r.youtube_link or "",
+        })
+        for r in rows
+    }
+
+
+def _ingredients_by_day_for_row(plan_row) -> dict:
+    """Returns the {tag: [zutat, ...]} breakdown for a MealPlanORM row, in the shape
+    MealPlan.from_dict() expects. Plans created before the day filter existed have no
+    DailyIngredientORM rows yet - those are computed on the fly from the plan's weekly_plan +
+    recipes instead (same deterministic, AI-free logic as at plan-creation time, see
+    AIClient._ingredients_by_day), so the filter works immediately for already-existing plans too,
+    not only ones created after this feature shipped."""
+    if plan_row.daily_ingredients:
+        by_day: dict = {}
+        for row in plan_row.daily_ingredients:
+            by_day.setdefault(row.day, []).append({"name": row.name, "menge": row.amount, "einheit": row.unit})
+        return by_day
+    if not plan_row.weekly_plan or not plan_row.recipes:
+        return {}
+    recipes = _recipes_from_rows(plan_row.recipes)
+    return {
+        tag: [i.to_dict() for i in items]
+        for tag, items in AIClient._ingredients_by_day(plan_row.weekly_plan, recipes).items()
+    }
+
+
+def _apply_checked_state(items: List[Ingredient], checked_names) -> List[Ingredient]:
+    """Sets each ingredient's checked flag from a shared set of checked-off (casefolded) names
+    rather than a per-row stored flag - the identity a checked-off ingredient is tracked by, since
+    the day-filtered view recomputes its own item list on the fly (see filtered_shopping_list) and
+    has no stable row/index to store a flag on. Used for both the "Gesamt" list and every filtered
+    view, so checking an ingredient off in one shows it checked in the other too."""
+    checked_cf = {n.casefold() for n in (checked_names or [])}
+    for item in items:
+        item.checked = item.name.strip().casefold() in checked_cf
+    return items
 
 
 def load_plan() -> Optional[MealPlan]:
@@ -300,7 +362,7 @@ def load_plan() -> Optional[MealPlan]:
         plan_row = _latest_plan_row(session)
         if plan_row is None:
             return None
-        return MealPlan.from_dict({
+        plan = MealPlan.from_dict({
             "wochenplan": plan_row.weekly_plan,
             "rezepte": {
                 r.name: {
@@ -315,23 +377,46 @@ def load_plan() -> Optional[MealPlan]:
             },
             "einkaufsliste": plan_row.shopping_list,
             "temperaturen": plan_row.temperatures,
-            "einkaufsliste_erstellt": plan_row.shopping_list_generated,
+            "zutaten_pro_tag": _ingredients_by_day_for_row(plan_row),
         })
+        _apply_checked_state(plan.shopping_list, plan_row.checked_ingredients)
+        return plan
 
 
-def save_shopping_list(items: List[Ingredient]) -> List[Ingredient]:
-    """Overwrites the current (latest) plan's shopping list with a freshly AI-consolidated one and
-    marks it as generated - called after AIClient.generate_shopping_list(), the on-demand action
-    triggered by the "Einkaufsliste erstellen" button rather than happening automatically on every
-    plan creation."""
+def filtered_shopping_list(days: List[str]) -> List[Ingredient]:
+    """Returns the clean, consolidated shopping list for just the given subset of days (see
+    AIClient.filter_ingredients_by_days) - an instant, AI-free computation over the current plan's
+    per-day breakdown. Checked-off state is applied from the same shared, name-keyed set as the
+    "Gesamt" list (see _apply_checked_state), so it's consistent between filtered and unfiltered
+    views instead of being lost while filtering."""
     with db.SessionLocal() as session:
         plan_row = _latest_plan_row(session)
         if plan_row is None:
-            plan_row = db.MealPlanORM(weekly_plan={}, shopping_list=[], temperatures={})
-            session.add(plan_row)
-            session.flush()
+            return []
+        ingredients_by_day = {
+            tag: [Ingredient.from_dict(i) for i in items]
+            for tag, items in _ingredients_by_day_for_row(plan_row).items()
+        }
+        checked_names = plan_row.checked_ingredients
+    items = AIClient.filter_ingredients_by_days(ingredients_by_day, days)
+    return _apply_checked_state(items, checked_names)
 
-        plan_row.shopping_list = [i.to_dict() for i in items]
-        plan_row.shopping_list_generated = True
+
+def set_ingredient_checked(name: str, checked: bool) -> bool:
+    """Checks/unchecks an ingredient by name in the current (latest) plan - the mechanism the day
+    filter's checkboxes use, since a filtered view's items have no stable index into shopping_list
+    (see _apply_checked_state). Also what set_shopping_list_checked (the index-based, "Gesamt"-list
+    endpoint) delegates to under the hood, so both ultimately update the same shared state."""
+    with db.SessionLocal() as session:
+        plan_row = _latest_plan_row(session)
+        if plan_row is None:
+            return False
+        name_cf = name.strip().casefold()
+        names = {n.casefold() for n in (plan_row.checked_ingredients or [])}
+        if checked:
+            names.add(name_cf)
+        else:
+            names.discard(name_cf)
+        plan_row.checked_ingredients = sorted(names)
         session.commit()
-        return items
+        return True

@@ -12,6 +12,7 @@ from storage import (
     add_shopping_list_item,
     delete_custom_recipe,
     delete_shopping_list_item,
+    filtered_shopping_list,
     get_custom_recipe,
     load_custom_recipes,
     load_household,
@@ -19,8 +20,8 @@ from storage import (
     save_custom_recipe,
     save_household,
     save_plan,
-    save_shopping_list,
     set_custom_recipe_favorite,
+    set_ingredient_checked,
     set_shopping_list_checked,
     update_shopping_list_item,
 )
@@ -209,21 +210,34 @@ def api_delete_shopping_list_item(index):
     return jsonify({"status": "ok", "einkaufsliste": [i.to_dict() for i in einkaufsliste]})
 
 
-@app.route("/api/plan/einkaufsliste/erstellen", methods=["POST"])
-def api_generate_shopping_list():
-    """Runs the on-demand AI consolidation over the current plan's shopping list (see
-    AIClient.generate_shopping_list) and persists the result - triggered explicitly by the user via
-    a button instead of automatically on every plan creation, since it's a dedicated AI call with
-    its own latency."""
-    plan = load_plan()
-    if plan is None:
-        return jsonify({"status": "fehler", "meldung": "Es existiert noch kein Essensplan."}), 404
-    try:
-        einkaufsliste = AIClient().generate_shopping_list(plan.shopping_list)
-    except Exception as exc:
-        return jsonify({"status": "fehler", "meldung": str(exc)}), 500
-    einkaufsliste = save_shopping_list(einkaufsliste)
+@app.route("/api/plan/einkaufsliste/gefiltert", methods=["POST"])
+def api_filtered_shopping_list():
+    """Returns the clean, consolidated shopping list for just the given subset of days (see
+    storage.filtered_shopping_list) - instantly recomputed on every filter change, but with the same
+    checked-off state as the "Gesamt" list (name-keyed, see storage.set_ingredient_checked) since
+    the recomputed items have no stable index into the saved shopping list. Editing/adding/deleting
+    items still only happens on the unfiltered "Gesamt" list."""
+    data = request.get_json(force=True)
+    tage = data.get("tage")
+    if not isinstance(tage, list) or not tage:
+        return jsonify({"status": "fehler", "meldung": "Bitte mindestens einen Tag auswählen."}), 400
+    einkaufsliste = filtered_shopping_list(tage)
     return jsonify({"status": "ok", "einkaufsliste": [i.to_dict() for i in einkaufsliste]})
+
+
+@app.route("/api/plan/einkaufsliste/gefiltert/abhaken", methods=["POST"])
+def api_check_filtered_shopping_list_item():
+    """Checks or unchecks a shopping-list item by name (see storage.set_ingredient_checked) -
+    used by the day-filtered view, whose recomputed items have no stable index into the saved
+    shopping list to check off by position like api_check_shopping_list_item does."""
+    data = request.get_json(force=True)
+    name = (data.get("name") or "").strip()
+    if not name:
+        return jsonify({"status": "fehler", "meldung": "Kein Artikelname angegeben."}), 400
+    checked = bool(data.get("abgehakt", False))
+    if not set_ingredient_checked(name, checked):
+        return jsonify({"status": "fehler", "meldung": "Es existiert noch kein Essensplan."}), 404
+    return jsonify({"status": "ok"})
 
 
 @app.route("/api/plan/erstellen", methods=["POST"])

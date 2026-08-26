@@ -69,9 +69,29 @@ class MealPlanORM(Base):
     weekly_plan = Column("wochenplan", JSON, default=dict)
     shopping_list = Column("einkaufsliste", JSON, default=list)
     temperatures = Column("temperaturen", JSON, default=dict)
-    shopping_list_generated = Column("einkaufsliste_erstellt", Boolean, default=False)
+    # Casefolded ingredient names checked off so far - a name (not the shopping_list row index) is
+    # the checked-state's identity, since the day-filtered view recomputes its own item list on the
+    # fly (see storage.filtered_shopping_list) and has no stable index into shopping_list to key on.
+    checked_ingredients = Column("abgehakte_zutaten", JSON, default=list)
 
     recipes = relationship("RecipeORM", back_populates="meal_plan", cascade="all, delete-orphan")
+    daily_ingredients = relationship("DailyIngredientORM", back_populates="meal_plan", cascade="all, delete-orphan")
+
+
+class DailyIngredientORM(Base):
+    """One ingredient's clean, already-consolidated amount needed on a single day of an archived
+    plan - lets the shopping list's day filter (see storage.filtered_shopping_list) sum just the
+    selected days' rows instead of re-running the whole aggregation/AI pipeline on every change."""
+    __tablename__ = "tageszutat"
+
+    id = Column(Integer, primary_key=True)
+    meal_plan_id = Column("essensplan_id", Integer, ForeignKey("essensplan.id"), nullable=False)
+    day = Column("tag", String, nullable=False)
+    name = Column(String, nullable=False)
+    amount = Column("menge", String, default="")
+    unit = Column("einheit", String, default="")
+
+    meal_plan = relationship("MealPlanORM", back_populates="daily_ingredients")
 
 
 class NutritionColumnsMixin:
@@ -185,7 +205,7 @@ def init_db() -> None:
             _migrate_profile_table()
     Base.metadata.create_all(engine)
     _ensure_columns("profil", {"praeferenzen": "JSON DEFAULT '[]'"})
-    _ensure_columns("essensplan", {"einkaufsliste_erstellt": "BOOLEAN DEFAULT 0"})
+    _ensure_columns("essensplan", {"abgehakte_zutaten": "JSON DEFAULT '[]'"})
     _ensure_columns("rezept", {**NUTRITION_COLUMNS, "youtube_link": "TEXT DEFAULT ''"})
     _ensure_columns("eigenes_rezept", {
         **NUTRITION_COLUMNS,

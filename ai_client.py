@@ -28,6 +28,14 @@ from models import (
 
 _AMOUNT_RE = re.compile(r"\d+[.,]?\d*")
 _SYSTEM_PROMPT = "Du bist ein Ernährungsassistent und antwortest ausschließlich mit gültigem JSON."
+# Trailing Zusätze, die nur beschreiben, WIE VIEL von einer Zutat verwendet wird (nicht WAS es ist) -
+# "Pfeffer nach Geschmack" und "Pfeffer" sind für den Einkauf dieselbe Zutat, siehe
+# AIClient._strip_descriptive_suffix. Matcht nur am Zeilenende, mit optionalem Komma/Bindestrich
+# davor, damit z.B. "Ingwer-Sirup" (ein eigenständiger Zutatname) nicht angefasst wird.
+_VAGUE_QUANTITY_SUFFIX_RE = re.compile(
+    r"\s*[,-]?\s*(nach\s+(geschmack|wahl|belieben)|zum\s+abschmecken|optional|wenn\s+gew(?:ü|ue)nscht)\s*$",
+    re.IGNORECASE,
+)
 
 
 class AIClient:
@@ -375,7 +383,6 @@ Gib AUSSCHLIESSLICH gültiges JSON in genau diesem Format zurück, ohne weiteren
         recipes: dict[str, Recipe] = {}
         recipe_keys_by_dish: dict[str, dict[int, str]] = {}
 
-        usage_counts: dict[str, int] = {}
         for day, meals in weekly_choice.items():
             weekly_plan[day] = {}
             for meal, dish_name in meals.items():
@@ -390,140 +397,58 @@ Gib AUSSCHLIESSLICH gültiges JSON in genau diesem Format zurück, ohne weiteren
                 if key not in recipes:
                     recipes[key] = self._scale_recipe(dish, servings)
                 weekly_plan[day][meal] = key
-                usage_counts[key] = usage_counts.get(key, 0) + 1
 
-        # Ein Gericht, das mehrmals in der Woche vorkommt, wird auch mehrmals gekocht - die
-        # Einkaufsliste braucht daher die Zutaten je Verwendung, nicht nur einmal pro Rezeptname.
-        # Die Liste bleibt hier bewusst die reine, deterministisch aufsummierte Rohfassung (kann
-        # dieselbe Zutat noch mehrfach mit unterschiedlicher Einheit enthalten, z.B. einmal in g,
-        # einmal in ml) - das eigentliche Zusammenfassen zu einer sauberen Einkaufsliste passiert
-        # erst auf Knopfdruck des Nutzers, siehe generate_shopping_list().
-        shopping_list = self._aggregate_shopping_list(recipes, usage_counts)
-        return MealPlan(weekly_plan=weekly_plan, recipes=recipes, shopping_list=shopping_list, temperatures=temperatures)
-
-    def generate_shopping_list(self, items: list[Ingredient]) -> list[Ingredient]:
-        """Turns the raw, per-recipe aggregated shopping list into the clean list a person would
-        actually take to the store - triggered explicitly by the user (via a button) rather than
-        automatically on every plan creation, since it's a dedicated AI call of its own.
-
-        Unlike the deterministic aggregation in _aggregate_shopping_list (which can only safely sum
-        entries that already share the exact same name and unit), this asks the AI to both decide
-        WHICH entries describe the same food (singular/plural, minor wording differences, "X oder
-        Y" alternatives, ...) AND settle on ONE final, realistic amount and sensible unit per food -
-        including cases the deterministic merge can't resolve on its own, like the same ingredient
-        appearing once as a weight (g/kg) and once as a volume (ml/l) across different recipes
-        (e.g. "7 g Pfeffer" and "40 ml Pfeffer"), where combining them requires the kind of
-        real-world kitchen judgment (typical density, realistic shopping units) that isn't safe to
-        hard-code as a conversion table.
-
-        Falls back to the original, merely name-deduplicated list if the AI call fails outright or
-        returns something structurally unusable, so a bad AI response never loses items from the
-        list - it just leaves it less tidy than intended.
-        """
-        items = self._merge_exact_name_duplicates(items)
-        if len(items) < 2:
-            return items
-
-        lines = "\n".join(
-            f"{idx}. " + " ".join(part for part in (item.amount, item.unit, item.name) if part)
-            for idx, item in enumerate(items)
+        # Pro Tag wird festgehalten, welche Zutaten (schon sauber zusammengefasst und einheitlich in
+        # der Einheit) an diesem Tag gebraucht werden - die Grundlage für den Tage-Filter der
+        # Einkaufsliste (siehe storage.filtered_shopping_list). Die "Gesamt"-Wochenliste ist einfach
+        # derselbe Filter mit allen Tagen ausgewählt, statt einer eigenen, ai_client-internen
+        # Aggregation - so gibt es nur einen Zusammenfassungsweg, kein separates "roh vs.
+        # zusammengefasst" mehr, das erst per Knopfdruck bereinigt werden müsste.
+        ingredients_by_day = self._ingredients_by_day(weekly_plan, recipes)
+        shopping_list = self.filter_ingredients_by_days(ingredients_by_day, list(weekly_plan.keys()))
+        return MealPlan(
+            weekly_plan=weekly_plan, recipes=recipes, shopping_list=shopping_list,
+            temperatures=temperatures, ingredients_by_day=ingredients_by_day,
         )
-        prompt = f"""Das ist eine automatisch aus einem Wochen-Essensplan zusammengestellte Einkaufsliste
-(Menge, Einheit, Name je Zeile). Weil sie aus vielen einzelnen Rezepten aufsummiert wurde, können
-manche Zeilen dasselbe Lebensmittel meinen, aber getrennt gelandet sein - auch mit unterschiedlicher
-Einheit (z.B. "7 g Pfeffer" und "40 ml Pfeffer", weil das eine Rezept es gewogen und das andere in
-einem Löffelmaß angegeben hat). Erstelle daraus die fertige Einkaufsliste, die ein Mensch tatsächlich
-zum Einkaufen mitnehmen würde: jedes Lebensmittel genau EIN Mal, mit EINER sinnvoll gerundeten
-Gesamtmenge in einer für den Einkauf passenden Einheit (g/kg für Gewicht, ml/l für Flüssigkeiten,
-Stück/Bund/Dose/Zehe/... für Stückzahlen).
-
-Beachte beim Zusammenfassen:
-- Singular/Plural gehören zusammen (z.B. "Zwiebel" und "Zwiebeln").
-- Rein beschreibende Zusätze, die nur sagen WIE/WOFÜR die Zutat verwendet wird, ändern nicht WAS es
-  ist - ignoriere sie beim Gruppieren (z.B. "Honig" und "Honig zum Servieren" gehören zusammen;
-  ebenso "frische Petersilie", "Petersilie, gehackt" und "Petersilie").
-- Bei "X oder Y" (eine im Rezept genannte Ersatz-/Alternativzutat): wenn X bereits eine eigene
-  Position in der Liste ist, gehört "X oder Y" zu X dazu, da der Einkauf von X den Bedarf schon
-  deckt (z.B. "Honig" und "Honig oder Ahornsirup" gehören zusammen - zur Gruppe von "Honig").
-- Zusammengesetzte Wörter, die dadurch eine ANDERE, eigenständige Zutat bezeichnen, bleiben GETRENNT
-  (z.B. "Honig" und "Honigmelone" sind NICHT dasselbe - eine Honigmelone ist eine Melonensorte,
-  kein Honig; ebenso "Kokosmilch" gehört NICHT zu "Milch").
-- Unterschiedliche Sorten/Varianten bleiben ebenfalls GETRENNT (z.B. "rote Paprika" und "grüne
-  Paprika") - im Zweifel lieber getrennt lassen als falsch zusammenzufassen.
-- Mengen ohne Zahl (z.B. "nach Geschmack", "1 Prise") lassen sich nicht sinnvoll aufaddieren - so
-  eine Zeile bei ihrer Gruppe als eigener, unveränderter Eintrag stehen lassen statt eine Zahl zu
-  erfinden.
-- JEDE Zeile von 0 bis {len(items) - 1} muss in der Ausgabe wiederzufinden sein (verrechnet in einer
-  Gruppe oder als eigener Eintrag) - keine darf verloren gehen oder erfunden werden.
-
-{lines}
-
-Gib AUSSCHLIESSLICH gültiges JSON in genau diesem Format zurück, ohne weiteren Text:
-{{"einkaufsliste": [{{"menge": "500", "einheit": "g", "name": "Zwiebeln"}}, {{"menge": "1", "einheit": "Bund", "name": "Petersilie"}}]}}"""
-
-        data = self._ask_json(prompt)
-        raw_list = data.get("einkaufsliste")
-        if not isinstance(raw_list, list) or not raw_list:
-            return items
-
-        result = []
-        for entry in raw_list:
-            if not isinstance(entry, dict):
-                continue
-            name = str(entry.get("name", "")).strip()
-            if not name:
-                continue
-            result.append(Ingredient(
-                name=name,
-                amount=str(entry.get("menge", "")).strip(),
-                unit=str(entry.get("einheit", "")).strip(),
-            ))
-        if not result:
-            return items
-
-        # Die KI kann zwei ursprünglich getrennte Gruppen bilden, die zufällig auf denselben Namen
-        # UND dieselbe Einheit hinauslaufen - das wird hier noch einmal exakt (nicht KI-basiert)
-        # zusammengefasst, sonst stünde derselbe Name/dieselbe Einheit unnötig zweimal da.
-        return self._merge_exact_name_and_unit_duplicates(result)
 
     @staticmethod
-    def _merge_exact_name_and_unit_duplicates(items: list[Ingredient]) -> list[Ingredient]:
-        """Sums entries that already share the exact same name AND unit into one - safe to always
-        do (no unit-conversion guessing involved), used as a final cleanup after AI-driven grouping
-        since two independently-decided groups can each leave behind a same-named, same-unit
-        leftover (see generate_shopping_list)."""
-        by_key: dict[tuple[str, str], list[Ingredient]] = {}
-        order: list[tuple[str, str]] = []
-        for item in items:
-            key = (item.name.strip().casefold(), item.unit.strip().casefold())
-            if key not in by_key:
-                order.append(key)
-            by_key.setdefault(key, []).append(item)
-
-        result: list[Ingredient] = []
-        for key in order:
-            group = by_key[key]
-            if len(group) == 1:
-                result.append(group[0])
-                continue
-            amount = AIClient._parse_amount(group[0].amount)
-            if amount is None or any(AIClient._parse_amount(i.amount) is None for i in group):
-                result.extend(group)  # nicht-numerische Anteile (z.B. "nach Geschmack") unangetastet lassen
-                continue
-            total = sum(AIClient._parse_amount(i.amount) for i in group)
-            name = min((i.name for i in group if i.name), key=len)
-            amount_str, unit = AIClient._round_for_shopping(total, group[0].unit)
-            result.append(Ingredient(name=name, amount=amount_str, unit=unit))
-        return result
+    def _ingredients_by_day(weekly_plan: dict[str, dict[str, str]], recipes: dict[str, Recipe]) -> dict[str, list[Ingredient]]:
+        """Groups every recipe's (already headcount-scaled) ingredients by the day they're cooked on
+        and merges each day's ingredients down to one clean, unit-consistent entry per name, using
+        the same deterministic pipeline as filter_ingredients_by_days (see
+        _merge_exact_name_duplicates) - just scoped to a single day. This per-day breakdown is the
+        single source the whole-week shopping list and the day filter are both built from, see
+        _assemble_plan/filter_ingredients_by_days."""
+        return {
+            day: AIClient._merge_exact_name_duplicates(
+                [ingredient for key in meals.values() for ingredient in recipes[key].ingredients]
+            )
+            for day, meals in weekly_plan.items()
+        }
 
     @staticmethod
-    def _merge_exact_name_duplicates(items: list[Ingredient]) -> list[Ingredient]:
-        """Merges entries whose name matches exactly (case-insensitively) before the AI grouping
-        pass even runs - e.g. "Salz" with no unit and "Salz" in TL only ended up as two entries
-        because _aggregate_shopping_list groups by (name, unit), not name alone. This is deliberately
-        done with plain string equality (zero AI involvement, always correct) so the common case of
-        the exact same ingredient name recurring across recipes never depends on the AI's grouping
-        being consistent - it only has to handle genuinely fuzzy cases (singular/plural, wording)."""
+    def filter_ingredients_by_days(ingredients_by_day: dict[str, list[Ingredient]], days: list[str]) -> list[Ingredient]:
+        """Returns the clean, consolidated shopping list for just the given subset of days - the
+        basis for the shopping list's day filter. Purely deterministic (no AI call, see
+        _ingredients_by_day/_merge_exact_name_duplicates/_finalize_single_entry_per_name), so it can
+        run instantly on every filter change."""
+        items = [ingredient for day in days for ingredient in ingredients_by_day.get(day, [])]
+        merged = AIClient._merge_exact_name_duplicates(items)
+        return AIClient._finalize_single_entry_per_name(merged)
+
+    @staticmethod
+    def _finalize_single_entry_per_name(items: list[Ingredient]) -> list[Ingredient]:
+        """Last-resort, purely deterministic safety net enforcing the shopping list's core rule -
+        every ingredient name appears EXACTLY once - for whatever _merge_exact_name_duplicates could
+        not already merge into one line on its own (i.e. a name whose remaining lines use units with
+        no safe automatic conversion between them, e.g. a loose weight and a "Dose"/"Packung").
+
+        A vague, unnumbered line (e.g. "nach Geschmack") is dropped whenever a numeric line for the
+        same name exists - it is already covered by the measured amount - and only used on its own
+        when nothing numeric is left. Among numeric lines, a package/piece unit (Dose, Glas, Bund,
+        ...) is preferred over a loose weight/volume, since a whole package bought for one recipe
+        realistically covers a smaller loose amount needed by another; within the same kind of unit,
+        the larger amount wins as the more representative single line."""
         by_name: dict[str, list[Ingredient]] = {}
         order: list[str] = []
         for item in items:
@@ -531,30 +456,79 @@ Gib AUSSCHLIESSLICH gültiges JSON in genau diesem Format zurück, ohne weiteren
             if key not in by_name:
                 order.append(key)
             by_name.setdefault(key, []).append(item)
+
         result: list[Ingredient] = []
         for key in order:
             group = by_name[key]
             if len(group) == 1:
                 result.append(group[0])
+                continue
+            numeric = [i for i in group if AIClient._parse_amount(i.amount) is not None]
+            if not numeric:
+                result.append(group[0])
+                continue
+
+            def rank(item: Ingredient) -> tuple[int, float]:
+                unit_cf = item.unit.strip().casefold()
+                is_package = unit_cf in AIClient._DISCRETE_UNITS and unit_cf != ""
+                return (1 if is_package else 0, AIClient._parse_amount(item.amount) or 0.0)
+
+            result.append(max(numeric, key=rank))
+        return result
+
+    @staticmethod
+    def _merge_exact_name_duplicates(items: list[Ingredient]) -> list[Ingredient]:
+        """Merges entries whose name matches exactly (case-insensitively) into one - e.g. "Salz"
+        with no unit and "Salz" in TL only, mentioned in different recipes, only end up in the same
+        group here since they'd otherwise be two entries (one per distinct (name, unit) pair). Purely
+        deterministic string equality plus the unit-conversion/rounding logic in
+        _merge_ingredient_group/_normalize_single_entry - this is the core building block the whole
+        shopping list (both the per-day breakdown and, via filter_ingredients_by_days, the "Gesamt"
+        week view) is assembled from, see _ingredients_by_day.
+
+        Every name is first run through _strip_descriptive_suffix, so e.g. "Pfeffer" and "Pfeffer
+        nach Geschmack" are treated (and end up displayed) as the same ingredient here already."""
+        by_name: dict[str, list[Ingredient]] = {}
+        order: list[str] = []
+        for item in items:
+            name = AIClient._strip_descriptive_suffix(item.name)
+            if name != item.name:
+                item = Ingredient(name=name, amount=item.amount, unit=item.unit)
+            key = name.strip().casefold()
+            if key not in by_name:
+                order.append(key)
+            by_name.setdefault(key, []).append(item)
+        result: list[Ingredient] = []
+        for key in order:
+            group = by_name[key]
+            if len(group) == 1:
+                # Auch eine Zutat ohne Duplikat durchläuft die sichere Einheiten-Normalisierung
+                # (kg->g, l->ml, EL->TL, TL einer bekannten Flüssigkeit->ml) und die
+                # Einkaufs-Rundung - sonst bliebe z.B. "63.5 TL Olivenöl" unangetastet stehen, nur
+                # weil zufällig kein zweiter Olivenöl-Eintrag zum Zusammenführen da war.
+                result.append(AIClient._normalize_single_entry(group[0]))
             else:
                 result.extend(AIClient._merge_ingredient_group(group))
         return result
 
     @staticmethod
     def _merge_ingredient_group(group_items: list[Ingredient]) -> list[Ingredient]:
-        """Deterministically merges a group of Ingredients already judged (by generate_shopping_list)
-        to be the same food. Every item is converted to grams and summed into one running total
-        whenever that's safely possible - either because it's already a weight (g/kg), or because
-        it's a piece/slice count of an ingredient with a known average weight (e.g. "1 Baguette" or
-        "2 Scheiben Baguette", see _PIECE_WEIGHTS_G/_SLICE_WEIGHTS_G) - looked up by EACH ITEM'S OWN
-        name, not the group's shared display name, since a fuzzy AI grouping can combine differently-
-        named items (e.g. "Baguette" and "Brot") that must not borrow each other's piece weight.
+        """Deterministically merges a group of Ingredients that _merge_exact_name_duplicates already
+        judged to be the same food (same name, modulo case/whitespace/a trailing "nach Geschmack"-
+        style suffix). Every item is converted to grams and summed into one running total whenever
+        that's safely possible - either because it's already a weight (g/kg), or because it's a
+        piece/slice count of an ingredient with a known average weight (e.g. "1 Baguette" or "2
+        Scheiben Baguette", see _PIECE_WEIGHTS_G/_SLICE_WEIGHTS_G) - looked up by EACH ITEM'S OWN
+        name rather than the group's shared display name, purely so a future case-difference in the
+        group (e.g. "baguette" vs "Baguette") can never look up the wrong table entry.
 
         What's left over (a unit this function doesn't know how to turn into grams for that specific
         ingredient, e.g. "1 Dose" or "1 Bund") is kept as its own separate, individually clean entry
         rather than unsafely summed into the weight total or joined into a "125 g + 1 Stück"-style
-        formula string - so the final shopping list may occasionally show a food on two lines with
-        two different units, but never a mathematical expression as the amount.
+        formula string - so this function may still return a food on more than one line with
+        different units when they're genuinely incompatible. _finalize_single_entry_per_name is the
+        final guarantee that collapses those (rare) leftovers into exactly one line; this function
+        only handles what it can merge safely on its own.
 
         A teaspoon/tablespoon (after el->TL normalization) is handled in two possible ways: for a
         known spoonable solid (butter, sugar, flour, ... see _SPOON_WEIGHTS_G_PER_TL) it converts to
@@ -563,7 +537,7 @@ Gib AUSSCHLIESSLICH gültiges JSON in genau diesem Format zurück, ohne weiteren
         volume total instead - e.g. "9,4 EL Olivenöl" and "25 ml Olivenöl" both end up in ml.
 
         The shortest name in the group is used as the display name, as a simple heuristic for the
-        least descriptive/most generic phrasing (e.g. "Zwiebeln" over "kleine rote Zwiebel")."""
+        least decorated spelling (e.g. picking among minor case/whitespace variants)."""
         name = min((item.name for item in group_items if item.name), key=len, default=group_items[0].name)
 
         total_g = 0.0
@@ -605,12 +579,13 @@ Gib AUSSCHLIESSLICH gültiges JSON in genau diesem Format zurück, ohne weiteren
                 weight_used = True
                 continue
 
-            if unit_cf == "tl" and AIClient._piece_weight_for(item.name, AIClient._LIQUID_NAMES) is not None:
-                # Kein bekanntes Gewicht für diese Zutat pro TL, aber eine bekannte Flüssigkeit - ein
-                # Teelöffel ist per Definition ein Volumenmaß (1 TL = 5 ml), unabhängig davon, was
-                # darin gemessen wird, also anders als eine Gewichtsumrechnung immer exakt und
-                # sicher. Bewusst nur für bekannte Flüssigkeiten, nicht generell für jede unbekannte
-                # Zutat - "2 TL Reis" als "10 ml Reis" umzudeuten wäre genauso unüblich wie eine Formel.
+            if unit_cf == "tl":
+                # Kein bekanntes Gewicht für diese Zutat pro TL (siehe _SPOON_WEIGHTS_G_PER_TL oben) -
+                # ein Teelöffel ist aber per Definition ein Volumenmaß (1 TL = 5 ml), unabhängig davon,
+                # was darin gemessen wird, also anders als eine Gewichtsumrechnung immer exakt und
+                # sicher. Diese Umrechnung ist bewusst der Auffang für JEDEN verbleibenden TL-Eintrag
+                # (nicht nur bekannte Flüssigkeiten) - die App soll grundsätzlich keine TL/EL-Einheit
+                # mehr ausgeben, siehe auch _normalize_single_entry.
                 total_ml += amount * 5
                 volume_used = True
                 continue
@@ -618,11 +593,10 @@ Gib AUSSCHLIESSLICH gültiges JSON in genau diesem Format zurück, ohne weiteren
             sub = by_unit.setdefault(unit_cf, {"unit": unit, "total": 0.0})
             sub["total"] += amount
 
-        # Erst runden, DANN auf 0 prüfen - _round_for_shopping rundet zusätzlich auf einen "runden"
-        # Schritt (z.B. 0,3 g -> 0 g bei kleinen Mengen), das muss in die Prüfung einfließen, nicht
-        # nur der unrundierte Rohwert. Wenn Gewicht/Volumen (nach dem Runden) 0 ergeben - z.B. nur
-        # eine Spur eines Gewürzs über die ganze Woche - lieber die Zutat weglassen als einen
-        # irreführenden "0 g"-Eintrag zu zeigen.
+        # _round_for_shopping wandelt eine Spur-Menge, die sonst auf 0 gerundet würde, bereits selbst
+        # in mg/"1 ml" um (siehe dort) - "0" kommt hier also nur noch vor, wenn total_g/total_ml
+        # tatsächlich exakt 0 war (z.B. weil trotz weight_used/volume_used-Flag am Ende nichts übrig
+        # blieb), und wird dann wie bisher ganz weggelassen statt eine leere Zeile zu erzeugen.
         candidates = []
         if weight_used:
             rounded = AIClient._round_for_shopping(total_g, "g")
@@ -673,20 +647,10 @@ Gib AUSSCHLIESSLICH gültiges JSON in genau diesem Format zurück, ohne weiteren
     _SPOON_WEIGHTS_G_PER_TL = {
         "butter": 5, "zucker": 4, "honig": 7, "mehl": 3, "salz": 6, "pfeffer": 5, "zimt": 3,
         "kakao": 3, "paprikapulver": 3, "senf": 5, "backpulver": 4, "speisestärke": 3,
-        "chili": 2, "chiliflocken": 2, "kreuzkümmel": 3, "currypulver": 3, "oregano": 2,
-        "thymian": 2, "muskatnuss": 3, "ingwer": 3, "kurkuma": 3,
-    }
-    # Zutaten, die eindeutig Flüssigkeiten sind - nur für diese wird ein unbekanntes "TL" als
-    # Volumenmaß (5 ml) statt als eigene, unangetastete Einheit behandelt (siehe _merge_ingredient_
-    # group). Ohne diese Liste würde z.B. "2 TL Reis" fälschlich zu "10 ml Reis" umgedeutet - eine
-    # ebenso unübliche Einheit wie eine Formel, nur eben ohne "+".
-    _LIQUID_NAMES = {
-        "öl": True, "olivenöl": True, "sonnenblumenöl": True, "wasser": True, "essig": True,
-        "balsamico": True, "rotweinessig": True, "sahne": True, "milch": True, "kokosmilch": True,
-        "buttermilch": True, "wein": True, "rotwein": True, "weißwein": True, "brühe": True,
-        "gemüsebrühe": True, "rinderbrühe": True, "hühnerbrühe": True, "fischbrühe": True,
-        "saft": True, "zitronensaft": True, "limettensaft": True, "orangensaft": True,
-        "sirup": True, "ahornsirup": True, "kokoswasser": True, "sojasauce": True,
+        "chili": 2, "chiliflocken": 2, "chilischoten": 2, "kreuzkümmel": 3, "currypulver": 3,
+        "oregano": 2, "thymian": 2, "muskatnuss": 3, "ingwer": 3, "kurkuma": 3, "chiasamen": 4,
+        "kapern": 4, "kümmel": 2, "natron": 4, "zitronenschale": 2, "knoblauchpulver": 3,
+        "knoblpulver": 3, "pizzagewürz": 2, "majoran": 1, "rosmarin": 1,
     }
     # Zusammengesetzte Namen, die aus mehreren für sich genommen ebenfalls gültigen Token bestehen
     # (z.B. "Baguette oder Bauernbrot") - werden als GANZER Name nachgeschlagen, bevor überhaupt
@@ -731,14 +695,22 @@ Gib AUSSCHLIESSLICH gültiges JSON in genau diesem Format zurück, ohne weiteren
         onion. Continuous measures (g/ml, after kg->g/l->ml normalization) are rounded to a step size
         that grows with the amount (nobody writes "987,5 ml" on a shopping list, they'd write "1 l")
         and switch to the bigger display unit once that rounds up to 1000, for a natural read - same
-        as a person rounding while writing their own shopping list by hand."""
+        as a person rounding while writing their own shopping list by hand. A genuinely tiny weight
+        (e.g. a trace of a spice across the whole week) that would otherwise round down to "0 g"
+        switches to mg instead of disappearing - mg is one of the app's supported units precisely for
+        this case. Volume has no smaller supported unit than ml, so it rounds up to "1 ml" instead."""
         unit_cf = unit.strip().casefold()
         if unit_cf in AIClient._DISCRETE_UNITS:
             return AIClient._format_amount(math.ceil(total - 1e-9)), unit
         if unit_cf in ("g", "ml"):
-            total = AIClient._round_to_nice_step(total)
-            if total >= 1000:
-                return AIClient._format_amount(total / 1000), ("kg" if unit_cf == "g" else "l")
+            rounded = AIClient._round_to_nice_step(total)
+            if rounded == 0 and total > 0:
+                if unit_cf == "g":
+                    return AIClient._format_amount(max(round(total * 1000 / 50) * 50, 50)), "mg"
+                return "1", "ml"
+            if rounded >= 1000:
+                return AIClient._format_amount(rounded / 1000), ("kg" if unit_cf == "g" else "l")
+            return AIClient._format_amount(rounded), unit
         return AIClient._format_amount(total), unit
 
     @staticmethod
@@ -824,6 +796,16 @@ Gib AUSSCHLIESSLICH gültiges JSON in genau diesem Format zurück, ohne weiteren
         rounded = round(value, 1)
         return str(int(rounded)) if rounded == int(rounded) else str(rounded)
 
+    @staticmethod
+    def _strip_descriptive_suffix(name: str) -> str:
+        """Strips a trailing "nach Geschmack"/"nach Wahl"/"nach Belieben"/"zum Abschmecken"/"optional"
+        phrase from an ingredient name for shopping-list purposes. Such a phrase describes HOW MUCH
+        to use, not WHAT to buy, so leaving it in the name would make "Pfeffer nach Geschmack" and
+        "Pfeffer" look like two different foods to every exact-name dedup in this module - they must
+        become (and display as) the exact same ingredient, "Pfeffer"."""
+        cleaned = _VAGUE_QUANTITY_SUFFIX_RE.sub("", name).strip()
+        return cleaned or name
+
     # el->TL ist im Gegensatz zu kg/l->g/ml kein reiner Größenordnungswechsel, sondern eine feste
     # Küchen-Umrechnung (1 EL = 3 TL) - genauso sicher/exakt wie die anderen beiden, deshalb hier
     # mit aufgenommen statt nur für g/ml zu normalisieren.
@@ -841,39 +823,27 @@ Gib AUSSCHLIESSLICH gültiges JSON in genau diesem Format zurück, ohne weiteren
         return amount * factor, new_unit
 
     @staticmethod
-    def _aggregate_shopping_list(recipes: dict[str, Recipe], usage_counts: dict[str, int]) -> list[Ingredient]:
-        """Sums ingredient amounts across all uses of all recipes in the week (a recipe cooked on
-        three different days needs its ingredients three times), grouped by name + unit. Amounts
-        without a parseable number (e.g. "1 Prise", "nach Geschmack") are kept as distinct texts
-        instead of merged, since they can't be added up meaningfully."""
-        groups: dict[tuple[str, str], dict] = {}
-        for key, recipe in recipes.items():
-            count = usage_counts.get(key, 1)
-            for ingredient in recipe.ingredients:
-                if not ingredient.name:
-                    continue
-                amount = AIClient._parse_amount(ingredient.amount)
-                unit = ingredient.unit.strip()
-                if amount is not None:
-                    amount, unit = AIClient._normalize_unit(amount, unit)
-                group_key = (ingredient.name.strip().casefold(), unit.casefold())
-                group = groups.setdefault(group_key, {
-                    "name": ingredient.name, "unit": unit, "total": 0.0, "numeric": True, "texts": [],
-                })
-                if amount is None:
-                    group["numeric"] = False
-                    text = f"{count}x {ingredient.amount}".strip() if count > 1 and ingredient.amount else ingredient.amount
-                    if text and text not in group["texts"]:
-                        group["texts"].append(text)
-                else:
-                    group["total"] += amount * count
+    def _normalize_single_entry(item: Ingredient) -> Ingredient:
+        """Applies the same always-safe unit normalization and shopping-rounding that
+        _merge_ingredient_group applies when combining several entries, to a SINGLE entry that
+        happens not to share its name with any other line. Without this, an ingredient that never
+        collides with a duplicate would skip normalization entirely and could end up on the list in
+        a technically-correct but unhelpful unit, e.g. "63.5 TL Olivenöl" instead of "300 ml
+        Olivenöl" - not because merging duplicates missed it, but because there was only ever one
+        line for it to begin with. Applies kg/l/EL scale normalization, then always eliminates a
+        remaining TL - to a weight via the spoon-weight table for a known spoonable solid (e.g. "1 TL
+        Zimt" -> "3 g Zimt"), otherwise to ml via the fixed 1 TL = 5 ml definition (this app shows no
+        TL/EL unit at all). Deliberately does NOT apply the
+        piece-weight table (Stück->g), since that exists only to reconcile two DIFFERENT units of the
+        same food and would otherwise turn an already-natural single entry like "9 Stück Eier" into
+        an unnatural "540 g Eier"."""
+        amount = AIClient._parse_amount(item.amount)
+        if amount is None:
+            return item
+        amount, unit = AIClient._normalize_unit(amount, item.unit.strip())
+        if unit.casefold() == "tl":
+            spoon_g = AIClient._piece_weight_for(item.name, AIClient._SPOON_WEIGHTS_G_PER_TL)
+            amount, unit = (amount * spoon_g, "g") if spoon_g is not None else (amount * 5, "ml")
+        amount_str, unit = AIClient._round_for_shopping(amount, unit)
+        return Ingredient(name=item.name, amount=amount_str, unit=unit)
 
-        shopping_list = [
-            Ingredient(
-                name=group["name"],
-                unit=group["unit"],
-                amount=AIClient._format_amount(group["total"]) if group["numeric"] else " + ".join(group["texts"]),
-            )
-            for group in groups.values()
-        ]
-        return sorted(shopping_list, key=lambda i: i.name.casefold())

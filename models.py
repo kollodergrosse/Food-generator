@@ -2,6 +2,8 @@
 from dataclasses import dataclass, field
 from typing import List, Dict, Any
 
+from categories import categorize_ingredient
+
 
 DEFAULT_MEALS = ["Frühstück", "Mittag", "Abend"]
 WEEKDAYS = ["Montag", "Dienstag", "Mittwoch", "Donnerstag", "Freitag", "Samstag", "Sonntag"]
@@ -145,12 +147,17 @@ class Ingredient:
     checked: bool = False  # only relevant in the shopping list (already bought)
 
     def to_dict(self) -> Dict[str, Any]:
-        """Serializes the ingredient to the German-keyed JSON shape used by the API and frontend."""
+        """Serializes the ingredient to the German-keyed JSON shape used by the API and frontend.
+        Includes a deterministically assigned shopping-list category (see categories.py) - harmless
+        even where it's unused (e.g. a recipe's own ingredient list), and this way every place that
+        serializes a shopping list (the "Gesamt" view, every day filter, manually added items, ...)
+        gets it automatically instead of relying on each call site to attach it separately."""
         return {
             "name": self.name,
             "menge": self.amount,
             "einheit": self.unit,
             "abgehakt": self.checked,
+            "kategorie": categorize_ingredient(self.name),
         }
 
     @classmethod
@@ -301,11 +308,10 @@ class MealPlan:
     recipes: Dict[str, Recipe]              # dish name -> recipe
     shopping_list: List[Ingredient]
     temperatures: Dict[str, float] = field(default_factory=dict)  # weekday -> max temperature (°C)
-    # Whether the shopping list was already run through the on-demand AI consolidation (see
-    # AIClient.generate_shopping_list) - false right after plan creation, when it's still just the
-    # raw, per-recipe aggregated list. Drives whether the frontend shows the "Einkaufsliste
-    # erstellen" button or the list itself.
-    shopping_list_generated: bool = False
+    # Pre-computed per-day breakdown of the shopping list (weekday -> already-consolidated
+    # ingredients needed that day) - the basis for filtering the shopping list to a subset of days,
+    # see AIClient.filter_ingredients_by_days.
+    ingredients_by_day: Dict[str, List[Ingredient]] = field(default_factory=dict)
 
     def to_dict(self) -> Dict[str, Any]:
         """Serializes the plan, including all its recipes and the shopping list, to the
@@ -315,7 +321,9 @@ class MealPlan:
             "rezepte": {name: recipe.to_dict() for name, recipe in self.recipes.items()},
             "einkaufsliste": [i.to_dict() for i in self.shopping_list],
             "temperaturen": self.temperatures,
-            "einkaufsliste_erstellt": self.shopping_list_generated,
+            "zutaten_pro_tag": {
+                tag: [i.to_dict() for i in items] for tag, items in self.ingredients_by_day.items()
+            },
         }
 
     @classmethod
@@ -330,5 +338,8 @@ class MealPlan:
             },
             shopping_list=[Ingredient.from_dict(i) for i in data.get("einkaufsliste", [])],
             temperatures=data.get("temperaturen", {}),
-            shopping_list_generated=bool(data.get("einkaufsliste_erstellt", False)),
+            ingredients_by_day={
+                tag: [Ingredient.from_dict(i) for i in items]
+                for tag, items in data.get("zutaten_pro_tag", {}).items()
+            },
         )
