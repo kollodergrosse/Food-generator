@@ -1,7 +1,10 @@
 """AI API module: the AI picks, per day and meal, a fitting dish from the household's dish database
 based on the weather forecast - it no longer invents recipes freely. Scaling ingredients to the
-actual number of participants and aggregating the shopping list happens deterministically in Python,
-since the dish data (unlike free-form AI output) is already trustworthy and structured."""
+actual number of participants and aggregating the shopping list happens deterministically in
+Python, since the dish data (unlike free-form AI output) is already trustworthy and structured -
+except for deciding which differently-worded ingredient names describe the same food (e.g. "Tomaten"
+vs. "reife Tomaten"), which is delegated to a small, grouping-only AI call once per plan creation
+(see AIClient._canonicalize_ingredient_names)."""
 import difflib
 import json
 import math
@@ -39,9 +42,11 @@ _VAGUE_QUANTITY_SUFFIX_RE = re.compile(
 
 
 class AIClient:
-    """Wraps the OpenAI chat API for the two AI-backed features of the app: picking a weekly meal
-    plan from the dish database (create_meal_plan) and estimating a dish's nutrition from its
-    ingredients (estimate_nutrition)."""
+    """Wraps the OpenAI chat API for the AI-backed features of the app: picking a weekly meal plan
+    from the dish database (create_meal_plan, which also triggers a second, internal AI call to
+    group differently-worded but identical ingredient names for the shopping list - see
+    _canonicalize_ingredient_names) and estimating a dish's nutrition from its ingredients
+    (estimate_nutrition)."""
 
     def __init__(self, api_key: str | None = None, model: str = "gpt-4o-mini"):
         """Creates the OpenAI client used for all requests. Falls back to the OPENAI_API_KEY
@@ -398,30 +403,132 @@ Gib AUSSCHLIESSLICH gültiges JSON in genau diesem Format zurück, ohne weiteren
                     recipes[key] = self._scale_recipe(dish, servings)
                 weekly_plan[day][meal] = key
 
+        # Verschiedene Rezepte benennen dasselbe Lebensmittel manchmal unterschiedlich (z.B. "Tomaten"
+        # vs. "reife Tomaten", "Petersilie" vs. "frische Petersilie, gehackt") - eine reine
+        # Exact-Name-Zusammenführung würde das als zwei Positionen auf der Einkaufsliste stehen
+        # lassen. Ein einmaliger KI-Aufruf pro Planerstellung entscheidet NUR, welche Namen dasselbe
+        # Lebensmittel meinen (siehe _canonicalize_ingredient_names) - Mengen/Einheiten bleiben
+        # danach weiterhin rein deterministisch verrechnet (_merge_ingredient_group).
+        all_names = [ingredient.name for recipe in recipes.values() for ingredient in recipe.ingredients]
+        name_mapping = self._canonicalize_ingredient_names(all_names)
+
         # Pro Tag wird festgehalten, welche Zutaten (schon sauber zusammengefasst und einheitlich in
         # der Einheit) an diesem Tag gebraucht werden - die Grundlage für den Tage-Filter der
         # Einkaufsliste (siehe storage.filtered_shopping_list). Die "Gesamt"-Wochenliste ist einfach
         # derselbe Filter mit allen Tagen ausgewählt, statt einer eigenen, ai_client-internen
         # Aggregation - so gibt es nur einen Zusammenfassungsweg, kein separates "roh vs.
         # zusammengefasst" mehr, das erst per Knopfdruck bereinigt werden müsste.
-        ingredients_by_day = self._ingredients_by_day(weekly_plan, recipes)
+        ingredients_by_day = self._ingredients_by_day(weekly_plan, recipes, name_mapping)
         shopping_list = self.filter_ingredients_by_days(ingredients_by_day, list(weekly_plan.keys()))
         return MealPlan(
             weekly_plan=weekly_plan, recipes=recipes, shopping_list=shopping_list,
             temperatures=temperatures, ingredients_by_day=ingredients_by_day,
         )
 
+    def _canonicalize_ingredient_names(self, names: list[str]) -> dict[str, str]:
+        """Third AI-backed feature: asks the AI once per plan creation which of the week's
+        ingredient names actually describe the exact same food despite different wording (e.g.
+        "Tomaten" and "reife Tomaten", singular/plural, "Petersilie" vs. "frische Petersilie,
+        gehackt") - a judgment call that needs real-world food knowledge, unlike the exact-name
+        matching the rest of the shopping-list pipeline relies on.
+
+        Deliberately asks the AI ONLY to group names, never to touch amounts/units or do any
+        arithmetic itself (unlike the AI-driven shopping-list merge this app used before, which let
+        the AI both group AND sum amounts, and was replaced for being an extra on-demand step - see
+        git history) - the actual summing/rounding stays entirely in the existing deterministic
+        pipeline (_merge_ingredient_group/_round_for_shopping), which already does that reliably.
+        Grouping-only also makes the JSON response small and simple regardless of how many
+        ingredients the week has.
+
+        Returns a mapping from each original name (casefolded) to its group's canonical display name
+        (the shortest name in the group, same heuristic _merge_ingredient_group uses) - only for
+        names the AI actually placed in a group of 2+; a name with no duplicate is simply absent.
+        Returns an empty mapping (i.e. no renaming, degrading gracefully to the previous exact-name-
+        only behavior) when there's nothing to group, or the AI call fails or returns something
+        structurally unusable, so a bad/failed response never loses or corrupts a shopping-list
+        entry - it just leaves a few names less tidily merged than intended."""
+        unique_names = sorted({n.strip() for n in names if n.strip()}, key=str.casefold)
+        if len(unique_names) < 2:
+            return {}
+
+        numbered = "\n".join(f"{idx}. {name}" for idx, name in enumerate(unique_names))
+        prompt = f"""Das ist die Liste aller Zutatennamen, die diese Woche über alle Rezepte eines
+Essensplans hinweg vorkommen. Manche Namen bezeichnen exakt dasselbe Lebensmittel, sind aber
+unterschiedlich geschrieben oder mit einem zusätzlichen, rein beschreibenden Wort versehen (z.B.
+"Tomaten" und "reife Tomaten", "Zwiebel" und "Zwiebeln", "Petersilie" und "frische Petersilie,
+gehackt").
+
+Fasse NUR Namen zusammen, die tatsächlich dasselbe Lebensmittel meinen. Behandle folgende Fälle als
+GETRENNT (nicht zusammenfassen):
+- Unterschiedliche Sorten/Varianten (z.B. "rote Paprika" und "grüne Paprika").
+- Zusammengesetzte Wörter, die dadurch ein ANDERES Lebensmittel bezeichnen (z.B. "Honig" und
+  "Honigmelone"; "Milch" und "Kokosmilch").
+- Im Zweifel: lieber getrennt lassen als etwas fälschlich zusammenzufassen.
+
+Nummerierte Liste (0-indiziert, {len(unique_names)} Einträge):
+{numbered}
+
+Gib AUSSCHLIESSLICH gültiges JSON zurück: eine Liste von Gruppen, aber NUR für Namen, die
+tatsächlich zu einer Gruppe mit MINDESTENS 2 Einträgen gehören (Namen ohne Duplikat einfach
+weglassen). Nenne KEINE Mengen oder Einheiten, nur die Indizes. Format:
+{{"gruppen": [{{"indizes": [0, 3]}}, {{"indizes": [5, 7, 9]}}]}}"""
+
+        try:
+            data = self._ask_json(prompt)
+        except Exception:
+            return {}
+
+        groups = data.get("gruppen")
+        if not isinstance(groups, list):
+            return {}
+
+        mapping: dict[str, str] = {}
+        for group in groups:
+            if not isinstance(group, dict):
+                continue
+            indices = group.get("indizes")
+            if not isinstance(indices, list):
+                continue
+            group_names = [
+                unique_names[i] for i in indices if isinstance(i, int) and 0 <= i < len(unique_names)
+            ]
+            if len(group_names) < 2:
+                continue
+            canonical = min(group_names, key=len)
+            for name in group_names:
+                mapping[name.casefold()] = canonical
+        return mapping
+
     @staticmethod
-    def _ingredients_by_day(weekly_plan: dict[str, dict[str, str]], recipes: dict[str, Recipe]) -> dict[str, list[Ingredient]]:
+    def _ingredients_by_day(
+        weekly_plan: dict[str, dict[str, str]],
+        recipes: dict[str, Recipe],
+        name_mapping: dict[str, str] | None = None,
+    ) -> dict[str, list[Ingredient]]:
         """Groups every recipe's (already headcount-scaled) ingredients by the day they're cooked on
         and merges each day's ingredients down to one clean, unit-consistent entry per name, using
         the same deterministic pipeline as filter_ingredients_by_days (see
         _merge_exact_name_duplicates) - just scoped to a single day. This per-day breakdown is the
         single source the whole-week shopping list and the day filter are both built from, see
-        _assemble_plan/filter_ingredients_by_days."""
+        _assemble_plan/filter_ingredients_by_days.
+
+        name_mapping (casefolded original name -> canonical display name, see
+        _canonicalize_ingredient_names) is applied to each ingredient first, so e.g. "Tomaten" and
+        "reife Tomaten" already share one name by the time _merge_exact_name_duplicates groups them -
+        it only ever groups by exact name match and has no notion of wording variants on its own.
+        Optional and defaults to no renaming, since storage.py recomputes this for older, already-
+        stored plans that predate the mapping (see storage._ingredients_by_day_for_row)."""
+        mapping = name_mapping or {}
+
+        def renamed(ingredient: Ingredient) -> Ingredient:
+            canonical = mapping.get(ingredient.name.strip().casefold())
+            if canonical is None:
+                return ingredient
+            return Ingredient(name=canonical, amount=ingredient.amount, unit=ingredient.unit)
+
         return {
             day: AIClient._merge_exact_name_duplicates(
-                [ingredient for key in meals.values() for ingredient in recipes[key].ingredients]
+                [renamed(ingredient) for key in meals.values() for ingredient in recipes[key].ingredients]
             )
             for day, meals in weekly_plan.items()
         }
